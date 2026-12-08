@@ -119,11 +119,14 @@ jobs:
                   line = re.sub(r'\s*group-title="[^"]*"', '', line)
 
               safe_group = escape_m3u(group_name)
-              return line.replace(
-                  "#EXTINF:",
-                  f'#EXTINF: group-title="{safe_group}"',
-                  1
-              ).replace('  ', ' ')
+              # ⭐ #EXTINF: sonrası -1/0 süre değerinden SONRA ekle
+              line = re.sub(
+                  r'^(#EXTINF:\s*-?\d+)',
+                  rf'\1 group-title="{safe_group}"',
+                  line,
+                  count=1
+              )
+              return line.replace('  ', ' ')
 
           # ============ 4. SAYAÇLAR / BUFFER'LAR ============
           epg_line = None
