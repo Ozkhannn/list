@@ -37,71 +37,50 @@ jobs:
           import sys
           import difflib
           import requests
-          from requests.adapters import HTTPAdapter
-          from urllib3.util.retry import Retry
 
-          gist_id = os.environ.get("GIST_ID", "").strip()
-          # Secret içine tam URL girilmişse sonundaki gerçek ID'yi otomatik ayıkla
-          if "/" in gist_id:
-              gist_id = gist_id.rstrip("/").split("/")[-1]
-
-          github_token = os.environ.get("GITHUB_TOKEN", "").strip()
+          gist_id = os.environ.get("GIST_ID")
+          github_token = os.environ.get("GITHUB_TOKEN")
 
           if not gist_id or not github_token:
               print("❌ GIST_ID veya GITHUB_TOKEN eksik!")
               sys.exit(1)
 
-          session = requests.Session()
-          retries = Retry(total=3, backoff_factor=2, status_forcelist=[500, 502, 503, 504])
-          session.mount("https://", HTTPAdapter(max_retries=retries))
-
-          headers = {
-              "Authorization": f"token {github_token}",
-              "Accept": "application/vnd.github.v3+json"
-          }
+          headers = {"Authorization": f"token {github_token}"}
           gist_api = f"https://github.com{gist_id}"
 
           # ============ 1. GIST'TEN favoritv + logolar ÇEK ============
           try:
-              resp = session.get(gist_api, headers=headers, timeout=(15, 60))
+              resp = requests.get(gist_api, headers=headers, timeout=(10, 30))
               if resp.status_code != 200:
-                  print(f"❌ Gist okunamadı! HTTP: {resp.status_code} | Yanıt: {resp.text[:200]}")
+                  print(f"❌ Gist okunamadı! HTTP: {resp.status_code}")
                   sys.exit(1)
-
               gist_data = resp.json()
               files = gist_data.get("files", {})
 
               if "favoritv" not in files:
-                  print("❌ Gist'te 'favoritv' dosyası yok! Mevcut dosyalar:", list(files.keys()))
+                  print("❌ Gist'te 'favoritv' dosyası yok! Önce update workflow'u çalışmalı.")
                   sys.exit(1)
 
               if "logolar" not in files:
-                  print("❌ Gist'te 'logolar' dosyası yok! Mevcut dosyalar:", list(files.keys()))
+                  print("❌ Gist'te 'logolar' dosyası yok!")
                   sys.exit(1)
 
-              def get_full_content(file_info):
-                  if file_info.get("truncated") or not file_info.get("content"):
-                      r = session.get(file_info["raw_url"], headers=headers, timeout=(15, 60))
-                      r.raise_for_status()
-                      return r.text
-                  return file_info["content"]
-
-              favoritv_content = get_full_content(files["favoritv"])
-              logolar_content = get_full_content(files["logolar"])
+              favoritv_content = files["favoritv"]["content"]
+              logolar_content = files["logolar"]["content"]
 
               print(f"📄 favoritv: {len(favoritv_content.splitlines())} satır")
               print(f"🖼️ logolar: {len(logolar_content.splitlines())} satır\n")
 
           except Exception as e:
-              print(f"❌ Gist okuma hatası ({type(e).__name__}): {e}")
+              print(f"❌ Gist okuma hatası: {e}")
               sys.exit(1)
 
-          # ============ 2. NORMALİZASYON VE LOGOLARI PARSE ET ============
+          # ============ 2. LOGOLARI PARSE ET ============
           def normalize_name(name):
               s = name.lower()
               tr_map = str.maketrans("çğıöşü", "cgiosu")
               s = s.translate(tr_map)
-              s = re.sub(r'\b(tr|hd|fhd|uhd|4k|sd|raw|hevc|h265|yedek|backup)\b', ' ', s)
+              s = re.sub(r'\b(tr|hd|fhd|uhd|4k|sd|raw|hevc|h265)\b', ' ', s)
               s = re.sub(r'[^a-z0-9]', '', s)
               s = s.replace("snematv", "sinematv")
               return s
@@ -109,15 +88,15 @@ jobs:
           logo_map = {}
           for line in logolar_content.splitlines():
               line = line.strip()
-              if not line or line.startswith("#") or ">>>" not in line:
+              if not line or line.startswith("#"):
+                  continue
+              if ">>>" not in line:
                   continue
               name, url = line.split(">>>", 1)
               name = name.strip()
               url = url.strip()
               if name and url:
-                  norm = normalize_name(name)
-                  if norm:
-                      logo_map[norm] = url
+                  logo_map[normalize_name(name)] = url
 
           if not logo_map:
               print("⚠️ logolar dosyası boş, çıkılıyor.")
@@ -126,7 +105,7 @@ jobs:
           sorted_logo_keys = sorted(logo_map.keys(), key=len, reverse=True)
           print(f"🖼️ {len(logo_map)} logo eşlemesi yüklendi.\n")
 
-          # ============ 3. AKILLI EŞLEŞTİRME MOTORU ============
+          # ============ 3. YARDIMCI FONKSİYONLAR ============
           def escape_m3u(value):
               return value.replace("\\", "\\\\").replace('"', '\\"')
 
@@ -136,28 +115,32 @@ jobs:
           )
 
           def find_logo(display_name):
+              if not logo_map:
+                  return None
+
               key = normalize_name(display_name)
               if not key:
                   return None
 
+              # 1. Tam eşleşme (hızlı)
               if key in logo_map:
                   return logo_map[key]
 
-              # Sayı korumalı içerme kontrolü (TV 4 != TV 48, Sinema TV == Sinema TV 2)
+              # 2. Sayı korumalı eşleşme (TV 4 != TV 48, Sinema TV == Sinema TV 2)
               for logo_key in sorted_logo_keys:
                   if logo_key[-1].isdigit():
                       pattern = re.escape(logo_key) + r'(?!\d)'
                   else:
                       pattern = re.escape(logo_key)
-
                   if re.search(pattern, key):
                       return logo_map[logo_key]
 
-              # Uzun ve rakamsız kanal adları için güvenli bulanık eşleşme
+              # 3. Bulanık eşleşme (yalnızca rakamsız uzun isimlerde)
               if len(key) >= 6 and not any(c.isdigit() for c in key):
                   best_url = None
                   best_ratio = 0.0
-                  for logo_key in sorted_logo_keys:
+
+                  for logo_key, logo_url in logo_map.items():
                       if any(c.isdigit() for c in logo_key):
                           continue
                       if abs(len(key) - len(logo_key)) > 2:
@@ -165,7 +148,8 @@ jobs:
                       ratio = difflib.SequenceMatcher(None, key, logo_key).ratio()
                       if ratio > best_ratio:
                           best_ratio = ratio
-                          best_url = logo_map[logo_key]
+                          best_url = logo_url
+
                   if best_ratio >= 0.85:
                       return best_url
 
@@ -233,11 +217,11 @@ jobs:
 
           # ============ 6. GIST'E YAZ ============
           try:
-              upd = session.patch(
+              upd = requests.patch(
                   gist_api,
                   headers=headers,
                   json={"files": {"favoritv": {"content": final_output}}},
-                  timeout=(15, 60),
+                  timeout=(10, 30),
               )
           except Exception as e:
               print(f"❌ Gist PATCH hatası: {e}")
