@@ -1,0 +1,194 @@
+name: Logo Güncelleme (favoritv)
+
+on:
+  workflow_run:
+    workflows: ["Günlük IPTV Güncelleme 1.2 (favoritv)"]
+    types:
+      - completed
+  workflow_dispatch:
+
+jobs:
+  logos:
+    # Sadece önceki workflow BAŞARILI olduysa çalış
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Repo checkout
+        uses: actions/checkout@v4
+
+      - name: Python kurulumu
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Gerekli paketler
+        run: pip install requests
+
+      - name: Logoları uygula
+        env:
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GITHUB_TOKEN: ${{ secrets.GIST_TOKEN }}
+          PYTHONIOENCODING: utf-8
+        run: |
+          python <<'PYCODE'
+          import os
+          import re
+          import sys
+          import requests
+
+          gist_id = os.environ.get("GIST_ID")
+          github_token = os.environ.get("GITHUB_TOKEN")
+
+          if not gist_id or not github_token:
+              print("❌ GIST_ID veya GITHUB_TOKEN eksik!")
+              sys.exit(1)
+
+          headers = {"Authorization": f"token {github_token}"}
+          gist_api = f"https://api.github.com/gists/{gist_id}"
+
+          # ============ 1. GIST'TEN favoritv + logolar ÇEK ============
+          try:
+              resp = requests.get(gist_api, headers=headers, timeout=(10, 30))
+              if resp.status_code != 200:
+                  print(f"❌ Gist okunamadı! HTTP: {resp.status_code}")
+                  sys.exit(1)
+              gist_data = resp.json()
+              files = gist_data.get("files", {})
+
+              if "favoritv" not in files:
+                  print("❌ Gist'te 'favoritv' dosyası yok! Önce update workflow'u çalışmalı.")
+                  sys.exit(1)
+
+              if "logolar" not in files:
+                  print("❌ Gist'te 'logolar' dosyası yok!")
+                  sys.exit(1)
+
+              favoritv_content = files["favoritv"]["content"]
+              logolar_content = files["logolar"]["content"]
+
+              print(f"📄 favoritv: {len(favoritv_content.splitlines())} satır")
+              print(f"🖼️ logolar: {len(logolar_content.splitlines())} satır\n")
+
+          except Exception as e:
+              print(f"❌ Gist okuma hatası: {e}")
+              sys.exit(1)
+
+          # ============ 2. LOGOLARI PARSE ET ============
+          def normalize_name(name):
+              s = name.lower()
+              tr_map = str.maketrans("çğıöşü", "cgiosu")
+              s = s.translate(tr_map)
+              s = re.sub(r'\b(hd|fhd|uhd|4k|sd|raw|hevc|h265)\b', '', s)
+              s = re.sub(r'[^a-z0-9]', '', s)
+              return s
+
+          logo_map = {}
+          for line in logolar_content.splitlines():
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              if ">>>" not in line:
+                  continue
+              name, url = line.split(">>>", 1)
+              name = name.strip()
+              url = url.strip()
+              if name and url:
+                  logo_map[normalize_name(name)] = url
+
+          if not logo_map:
+              print("⚠️ logolar dosyası boş, çıkılıyor.")
+              sys.exit(0)
+
+          print(f"🖼️ {len(logo_map)} logo eşlemesi yüklendi.\n")
+
+          # ============ 3. YARDIMCI FONKSİYONLAR ============
+          def escape_m3u(value):
+              return value.replace("\\", "\\\\").replace('"', '\\"')
+
+          LOGO_PATTERN = re.compile(
+              r"""\s*(?:tvg-logo|logo)\s*=\s*(?:"[^"]*"|'[^']*')""",
+              re.IGNORECASE,
+          )
+
+          def find_logo(display_name):
+              if not logo_map:
+                  return None
+              key = normalize_name(display_name)
+              if key in logo_map:
+                  return logo_map[key]
+              for k, v in logo_map.items():
+                  if k and k in key:
+                      return v
+              return None
+
+          def apply_logo_to_extinf(line):
+              """#EXTINF satırına tvg-logo ekle (eskiyi temizleyerek)."""
+              if not line.startswith("#EXTINF"):
+                  return line, False
+
+              display_name = line.split(",", 1)[1].strip() if "," in line else ""
+              logo_url = find_logo(display_name)
+
+              # Eski logo varyantlarını her durumda temizle
+              line = LOGO_PATTERN.sub("", line)
+
+              if logo_url:
+                  safe_logo = escape_m3u(logo_url)
+                  line = line.replace(
+                      "#EXTINF:",
+                      f'#EXTINF: tvg-logo="{safe_logo}"',
+                      1
+                  )
+                  return line, True
+              return line, False
+
+          # ============ 4. FAVORİTV'İ İŞLE ============
+          lines = favoritv_content.splitlines()
+          output_lines = []
+          applied = 0
+          total_extinf = 0
+
+          for line in lines:
+              if line.strip().startswith("#EXTINF"):
+                  total_extinf += 1
+                  new_line, ok = apply_logo_to_extinf(line)
+                  output_lines.append(new_line)
+                  if ok:
+                      applied += 1
+              else:
+                  output_lines.append(line)
+
+          final_output = "\n".join(output_lines)
+          if not final_output.endswith("\n"):
+              final_output += "\n"
+
+          print(f"📺 Toplam #EXTINF: {total_extinf}")
+          print(f"🖼️ Logo eklenen: {applied}")
+          print(f"➖ Logo bulunamayan: {total_extinf - applied}\n")
+
+          # ============ 5. DEĞİŞİKLİK VAR MI? ============
+          if final_output == favoritv_content:
+              print("ℹ️ Değişiklik yok, Gist güncellenmedi.")
+              sys.exit(0)
+
+          # ============ 6. GIST'E YAZ ============
+          try:
+              upd = requests.patch(
+                  gist_api,
+                  headers=headers,
+                  json={"files": {"favoritv": {"content": final_output}}},
+                  timeout=(10, 30),
+              )
+          except Exception as e:
+              print(f"❌ Gist PATCH hatası: {e}")
+              sys.exit(1)
+
+          if upd.status_code == 200:
+              print("✨ favoritv logo ile güncellendi.")
+          else:
+              print(f"❌ Gist Güncelleme Hatası! HTTP: {upd.status_code}")
+              print(f"Yanıt: {upd.text[:300]}")
+              sys.exit(1)
+          PYCODE
