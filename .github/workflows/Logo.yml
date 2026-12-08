@@ -135,13 +135,24 @@ jobs:
               if key_stripped and key_stripped != key and key_stripped in logo_map:
                   return logo_map[key_stripped]
 
-              # 3. Logo anahtarı kanal adının içinde geçiyorsa (ATV Avrupa → ATV)
+              # 3. Prefix eşleşmesi (ATV Avrupa → ATV) — rakam kuralı ile
+              key_digits = get_digits(key)
               best_prefix_match = None
               best_prefix_len = 0
+
               for logo_key, logo_url in logo_map.items():
                   if len(logo_key) < 3:
                       continue
-                  if key.startswith(logo_key) and len(logo_key) > best_prefix_len:
+                  if not key.startswith(logo_key):
+                      continue
+
+                  logo_digits = get_digits(logo_key)
+
+                  # Logo anahtarında rakam varsa kanalın rakam setiyle eşit olmalı
+                  if logo_digits and logo_digits != key_digits:
+                      continue
+
+                  if len(logo_key) > best_prefix_len:
                       best_prefix_match = logo_url
                       best_prefix_len = len(logo_key)
 
@@ -149,7 +160,6 @@ jobs:
                   return best_prefix_match
 
               # 4. Fuzzy eşleşme (katı)
-              key_digits = get_digits(key)
               best_url, best_ratio, best_len = None, 0.0, 0
 
               for logo_key, logo_url in logo_map.items():
