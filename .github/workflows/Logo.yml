@@ -37,42 +37,63 @@ jobs:
           import sys
           import difflib
           import requests
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
 
-          gist_id = os.environ.get("GIST_ID")
-          github_token = os.environ.get("GITHUB_TOKEN")
+          gist_id = os.environ.get("GIST_ID", "").strip()
+          # Secret içine tam URL girilmişse sonundaki gerçek ID'yi otomatik ayıkla
+          if "/" in gist_id:
+              gist_id = gist_id.rstrip("/").split("/")[-1]
+
+          github_token = os.environ.get("GITHUB_TOKEN", "").strip()
 
           if not gist_id or not github_token:
               print("❌ GIST_ID veya GITHUB_TOKEN eksik!")
               sys.exit(1)
 
-          headers = {"Authorization": f"token {github_token}"}
+          session = requests.Session()
+          retries = Retry(total=3, backoff_factor=2, status_forcelist=[500, 502, 503, 504])
+          session.mount("https://", HTTPAdapter(max_retries=retries))
+
+          headers = {
+              "Authorization": f"token {github_token}",
+              "Accept": "application/vnd.github.v3+json"
+          }
           gist_api = f"https://github.com{gist_id}"
 
           # ============ 1. GIST'TEN favoritv + logolar ÇEK ============
           try:
-              resp = requests.get(gist_api, headers=headers, timeout=(10, 30))
+              resp = session.get(gist_api, headers=headers, timeout=(15, 60))
               if resp.status_code != 200:
-                  print(f"❌ Gist okunamadı! HTTP: {resp.status_code}")
+                  print(f"❌ Gist okunamadı! HTTP: {resp.status_code} | Yanıt: {resp.text[:200]}")
                   sys.exit(1)
+
               gist_data = resp.json()
               files = gist_data.get("files", {})
 
               if "favoritv" not in files:
-                  print("❌ Gist'te 'favoritv' dosyası yok! Önce update workflow'u çalışmalı.")
+                  print("❌ Gist'te 'favoritv' dosyası yok! Mevcut dosyalar:", list(files.keys()))
                   sys.exit(1)
 
               if "logolar" not in files:
-                  print("❌ Gist'te 'logolar' dosyası yok!")
+                  print("❌ Gist'te 'logolar' dosyası yok! Mevcut dosyalar:", list(files.keys()))
                   sys.exit(1)
 
-              favoritv_content = files["favoritv"]["content"]
-              logolar_content = files["logolar"]["content"]
+              def get_full_content(file_info):
+                  if file_info.get("truncated") or not file_info.get("content"):
+                      r = session.get(file_info["raw_url"], headers=headers, timeout=(15, 60))
+                      r.raise_for_status()
+                      return r.text
+                  return file_info["content"]
+
+              favoritv_content = get_full_content(files["favoritv"])
+              logolar_content = get_full_content(files["logolar"])
 
               print(f"📄 favoritv: {len(favoritv_content.splitlines())} satır")
               print(f"🖼️ logolar: {len(logolar_content.splitlines())} satır\n")
 
           except Exception as e:
-              print(f"❌ Gist okuma hatası: {e}")
+              print(f"❌ Gist okuma hatası ({type(e).__name__}): {e}")
               sys.exit(1)
 
           # ============ 2. NORMALİZASYON VE LOGOLARI PARSE ET ============
@@ -80,10 +101,8 @@ jobs:
               s = name.lower()
               tr_map = str.maketrans("çğıöşü", "cgiosu")
               s = s.translate(tr_map)
-              # Baştaki veya sondaki ülke kodları ve çözünürlük etiketlerini temizle
               s = re.sub(r'\b(tr|hd|fhd|uhd|4k|sd|raw|hevc|h265|yedek|backup)\b', ' ', s)
               s = re.sub(r'[^a-z0-9]', '', s)
-              # Bozuk karakter (İ harfi düşmesi vb.) düzeltmeleri
               s = s.replace("snematv", "sinematv")
               return s
 
@@ -104,7 +123,6 @@ jobs:
               print("⚠️ logolar dosyası boş, çıkılıyor.")
               sys.exit(0)
 
-          # Uzun anahtar kelimelerin önce eşleşmesi için sırala (örn: 'sinematv2' -> 'sinematv', 'tv48' -> 'tv4')
           sorted_logo_keys = sorted(logo_map.keys(), key=len, reverse=True)
           print(f"🖼️ {len(logo_map)} logo eşlemesi yüklendi.\n")
 
@@ -122,16 +140,12 @@ jobs:
               if not key:
                   return None
 
-              # 1. Tam eşleşme
               if key in logo_map:
                   return logo_map[key]
 
-              # 2. Sayı korumalı içerme kontrolü
-              # Örn: 'tv4' -> 'tv48' içinde eşleşmez (sayı devam ediyor)
-              # Örn: 'sinematv' -> 'sinematv2' içinde eşleşir (sonu harfle bitiyor)
+              # Sayı korumalı içerme kontrolü (TV 4 != TV 48, Sinema TV == Sinema TV 2)
               for logo_key in sorted_logo_keys:
                   if logo_key[-1].isdigit():
-                      # Logo rakamla bitiyorsa, kanal adında o rakamın hemen peşinden başka rakam gelmemeli
                       pattern = re.escape(logo_key) + r'(?!\d)'
                   else:
                       pattern = re.escape(logo_key)
@@ -139,7 +153,7 @@ jobs:
                   if re.search(pattern, key):
                       return logo_map[logo_key]
 
-              # 3. Uzun ve rakamsız kanal adları için güvenli bulanık eşleşme (eksik/bozuk harfler için)
+              # Uzun ve rakamsız kanal adları için güvenli bulanık eşleşme
               if len(key) >= 6 and not any(c.isdigit() for c in key):
                   best_url = None
                   best_ratio = 0.0
@@ -169,7 +183,6 @@ jobs:
 
               line = LOGO_PATTERN.sub("", line)
               safe_logo = escape_m3u(logo_url)
-              # #EXTINF:-1 yapısını bozmadan hemen yanına ekle
               line = re.sub(
                   r'^(#EXTINF:[^\s]*)',
                   rf'\1 tvg-logo="{safe_logo}"',
@@ -220,11 +233,11 @@ jobs:
 
           # ============ 6. GIST'E YAZ ============
           try:
-              upd = requests.patch(
+              upd = session.patch(
                   gist_api,
                   headers=headers,
                   json={"files": {"favoritv": {"content": final_output}}},
-                  timeout=(10, 30),
+                  timeout=(15, 60),
               )
           except Exception as e:
               print(f"❌ Gist PATCH hatası: {e}")
