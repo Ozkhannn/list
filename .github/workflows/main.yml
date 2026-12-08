@@ -1,4 +1,3 @@
-
 name: Günlük IPTV Güncelleme 1.2 (favoritv)
 
 on:
@@ -9,6 +8,7 @@ on:
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Repo checkout
@@ -17,7 +17,7 @@ jobs:
       - name: Python kurulumu
         uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.12'
 
       - name: Gerekli paketler
         run: pip install requests
@@ -26,12 +26,13 @@ jobs:
         env:
           GIST_ID: ${{ secrets.GIST_ID }}
           GITHUB_TOKEN: ${{ secrets.GIST_TOKEN }}
+          PYTHONIOENCODING: utf-8
         run: |
           python <<'PYCODE'
           import os
-          import requests
           import re
           import sys
+          import requests
 
           gist_id = os.environ.get("GIST_ID")
           github_token = os.environ.get("GITHUB_TOKEN")
@@ -40,10 +41,7 @@ jobs:
               print("❌ GIST_ID veya GITHUB_TOKEN eksik!")
               sys.exit(1)
 
-          headers = {
-              "Authorization": f"token {github_token}"
-          }
-
+          headers = {"Authorization": f"token {github_token}"}
           gist_api = f"https://api.github.com/gists/{gist_id}"
 
           browser_headers = {
@@ -54,474 +52,238 @@ jobs:
               )
           }
 
-          # =========================================================
-          # 1. GIST'TEN LİNKLERİ ÇEK
-          # =========================================================
-
+          # ============ 1. GIST'TEN LİNKLER + FILTER ÇEK ============
           try:
-              resp = requests.get(
-                  gist_api,
-                  headers=headers,
-                  timeout=30
-              )
-
+              resp = requests.get(gist_api, headers=headers, timeout=(10, 30))
               if resp.status_code != 200:
                   print(f"❌ Gist okunamadı! HTTP: {resp.status_code}")
                   sys.exit(1)
-
               gist_data = resp.json()
+              files = gist_data.get("files", {})
 
-              links_content = gist_data["files"]["links"]["content"]
+              if "links" not in files or "filter" not in files:
+                  eksik = [k for k in ("links", "filter") if k not in files]
+                  print(f"❌ Gist'te eksik dosya(lar): {eksik}")
+                  sys.exit(1)
 
               all_links = [
                   l.strip()
-                  for l in links_content.splitlines()
+                  for l in files["links"]["content"].splitlines()
                   if l.strip()
               ]
+              filter_content = files["filter"]["content"]
 
-              print(
-                  f"🔍 Toplam {len(all_links)} kaynak bağlantısı alındı.\n"
-              )
+              print(f"🔍 {len(all_links)} kaynak bağlantısı alındı.\n")
 
           except Exception as e:
               print(f"❌ Gist okuma hatası: {e}")
               sys.exit(1)
 
-          # =========================================================
-          # 2. FILTER.TXT OKU
-          # =========================================================
-
+          # ============ 2. FILTER'I PARSE ET ============
           ordered_keywords = []
+          current_cat = "Genel"
 
-          with open("filter.txt", "r", encoding="utf-8") as f:
+          for line in filter_content.splitlines():
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              if line.startswith("[") and line.endswith("]"):
+                  current_cat = line[1:-1]
+              else:
+                  for kw in (x.strip() for x in line.split(",") if x.strip()):
+                      ordered_keywords.append((kw, current_cat))
 
-              current_cat = "Genel"
+          if not ordered_keywords:
+              print("❌ filter içinde anahtar kelime yok!")
+              sys.exit(1)
 
-              for line in f:
+          print(
+              f"📑 {len(ordered_keywords)} anahtar kelime, "
+              f"{len(set(c for _, c in ordered_keywords))} kategori yüklendi.\n"
+          )
 
-                  line = line.strip()
-
-                  if not line or line.startswith("#"):
-                      continue
-
-                  if line.startswith("[") and line.endswith("]"):
-                      current_cat = line[1:-1]
-
-                  else:
-
-                      keywords = [
-                          x.strip()
-                          for x in line.split(",")
-                          if x.strip()
-                      ]
-
-                      for kw in keywords:
-                          ordered_keywords.append(
-                              (kw, current_cat)
-                          )
-
-          # =========================================================
-          # 3. YARDIMCI ARAÇLAR VE SAYAÇLAR
-          # =========================================================
-
+          # ============ 3. YARDIMCI FONKSİYONLAR ============
           def keyword_match(name, keyword):
-              return bool(
-                  re.search(
-                      re.escape(keyword.lower()),
-                      name.lower()
-                  )
-              )
+              return bool(re.search(re.escape(keyword.lower()), name.lower()))
+
+          def escape_m3u(value):
+              return value.replace("\\", "\\\\").replace('"', '\\"')
 
           def set_group_title(line, group_name, normal_mode=False):
-
-              # Mevcut normal filtre temizliği korunuyor.
               if normal_mode:
                   line = re.sub(
                       r'(group-title|tvg-group|tvg-name)="[^"]*"',
-                      '',
-                      line
+                      '', line
                   )
               else:
-                  # FULL modunda diğer kanal bilgilerini koru.
-                  line = re.sub(
-                      r'\s+group-title="[^"]*"',
-                      '',
-                      line
-                  )
+                  line = re.sub(r'\s*group-title="[^"]*"', '', line)
 
-              safe_group = group_name.replace('"', '\\"')
-
+              safe_group = escape_m3u(group_name)
               return line.replace(
                   "#EXTINF:",
                   f'#EXTINF: group-title="{safe_group}"',
                   1
-              )
+              ).replace('  ', ' ')
 
+          # ============ 4. SAYAÇLAR / BUFFER'LAR ============
           epg_line = None
-
-          # RAW içerik
           raw_content = ""
-
-          # FULL içerik
           full_content = ""
 
-          # Normal filtre içerikleri
-          keyword_buckets = {
-              item: ""
-              for item in ordered_keywords
-          }
+          keyword_buckets = {item: "" for item in ordered_keywords}
+
+          seen_urls = set()
 
           total_found = 0
           raw_count = 0
           full_count = 0
 
-          # =========================================================
-          # 4. KAYNAKLARI TARA
-          # =========================================================
-
-          print(
-              "🚀 Tarama işlemi başlatılıyor...\n"
-              + "-" * 50
-          )
+          # ============ 5. KAYNAKLARI TARA ============
+          print("🚀 Tarama işlemi başlatılıyor...\n" + "-" * 50)
 
           for link in all_links:
-
               tag = ""
               raw_mode = False
               full_mode = False
-
               current_link = link
 
-              # -----------------------------------------------------
-              # ALL / RAW MODU
-              # -----------------------------------------------------
-
-              if current_link.lower().startswith("all#"):
-
+              low = current_link.lower()
+              if low.startswith("all#"):
                   raw_mode = True
                   current_link = current_link[4:]
-
-              # -----------------------------------------------------
-              # FULL / TÜM KANALLAR MODU
-              # -----------------------------------------------------
-
-              elif current_link.lower().startswith("full#"):
-
+              elif low.startswith("full#"):
                   full_mode = True
                   current_link = current_link[5:]
 
-              # -----------------------------------------------------
-              # GROUP TITLE / URL AYIRMA
-              # -----------------------------------------------------
-
               if "#http" in current_link.lower():
-
                   parts = current_link.split("#", 1)
-
                   tag = parts[0].strip()
                   url = parts[1].strip()
-
               else:
-
-                  url = current_link
+                  url = current_link.strip()
 
               if full_mode and not tag:
-                  print(
-                      f"⚠️ FULL kaynağında grup adı eksik: {link[:80]}"
-                  )
+                  print(f"⚠️ FULL kaynağında grup adı eksik: {link[:80]}")
                   continue
 
-              if not url.startswith("http"):
+              if not url.lower().startswith("http"):
                   print(f"⚠️ Geçersiz URL atlandı: {url[:80]}")
                   continue
 
               try:
-
-                  # -------------------------------------------------
-                  # KAYNAĞI İNDİR
-                  # -------------------------------------------------
-
-                  r = requests.get(
-                      url,
-                      headers=browser_headers,
-                      timeout=30
-                  )
-
+                  r = requests.get(url, headers=browser_headers, timeout=(10, 60))
                   r.raise_for_status()
-
                   r.encoding = "utf-8"
-
                   lines = r.text.splitlines()
 
                   link_count = 0
 
-                  # -------------------------------------------------
-                  # EPG / EXT M3U BAŞLIĞI
-                  # -------------------------------------------------
-
                   if epg_line is None:
-
                       for l in lines:
-
                           if l.strip().upper().startswith("#EXTM3U"):
-
                               epg_line = l.strip()
                               break
 
-                  # =================================================
-                  # ALL / RAW MODU
-                  #
-                  # Kaynak içeriği korunur.
-                  # =================================================
-
+                  # ---- RAW / ALL MODU ----
                   if raw_mode:
-
                       raw_lines = []
-
                       for l in lines:
-
                           stripped = l.strip()
-
                           if stripped.upper().startswith("#EXTM3U"):
                               continue
-
                           raw_lines.append(l.rstrip())
-
                           if stripped.startswith("#EXTINF"):
                               raw_count += 1
                               link_count += 1
-
                       if raw_lines:
-
-                          raw_content += (
-                              "\n".join(raw_lines)
-                              + "\n"
-                          )
-
-                      print(
-                          f"✅ [RAW/ALL] {url[:50]}... -> "
-                          f"{link_count} kanal alındı."
-                      )
-
+                          raw_content += "\n".join(raw_lines) + "\n"
+                      print(f"✅ [RAW/ALL] {url[:50]}... -> {link_count} kanal alındı.")
                       continue
 
-                  # =================================================
-                  # FULL MODU
-                  #
-                  # Filtre uygulanmaz.
-                  # Bütün EXTINF kanalları alınır.
-                  # group-title belirtilen isim yapılır.
-                  # =================================================
-
+                  # ---- FULL MODU ----
                   if full_mode:
-
                       full_lines = []
-
                       for idx, line in enumerate(lines):
-
                           line = line.strip()
-
                           if not line.startswith("#EXTINF"):
                               continue
-
-                          url_line = (
-                              lines[idx + 1].strip()
-                              if idx + 1 < len(lines)
-                              else ""
-                          )
-
-                          if (
-                              not url_line
-                              or url_line.startswith("#")
-                          ):
+                          url_line = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+                          if not url_line or url_line.startswith("#"):
                               continue
-
-                          final_inf = set_group_title(
-                              line,
-                              tag,
-                              normal_mode=False
-                          )
-
-                          full_lines.append(
-                              f"{final_inf}\n{url_line}"
-                          )
-
+                          final_inf = set_group_title(line, tag, normal_mode=False)
+                          full_lines.append(f"{final_inf}\n{url_line}")
                           full_count += 1
                           link_count += 1
-
                       if full_lines:
-
-                          full_content += (
-                              "\n".join(full_lines)
-                              + "\n"
-                          )
-
-                      print(
-                          f"✅ [FULL] {url[:50]}... -> "
-                          f"{link_count} kanal alındı. "
-                          f"(Group: {tag})"
-                      )
-
+                          full_content += "\n".join(full_lines) + "\n"
+                      print(f"✅ [FULL] {url[:50]}... -> {link_count} kanal. (Group: {tag})")
                       continue
 
-                  # =================================================
-                  # NORMAL FİLTRE MODU
-                  #
-                  # filter.txt sıralaması korunur.
-                  # Grup varsa Gist links kullanılır.
-                  # Grup yoksa filter.txt kategorisi kullanılır.
-                  # =================================================
-
+                  # ---- NORMAL FİLTRE MODU ----
                   for idx, line in enumerate(lines):
-
                       line = line.strip()
+                      if not line.startswith("#EXTINF"):
+                          continue
 
-                      if line.startswith("#EXTINF"):
+                      display_name = line.split(",", 1)[1].strip() if "," in line else ""
+                      url_line = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
 
-                          display_name = ""
+                      if not url_line or url_line.startswith("#"):
+                          continue
 
-                          if "," in line:
+                      if url_line in seen_urls:
+                          continue
 
-                              display_name = (
-                                  line.split(",", 1)[1].strip()
-                              )
-
-                          url_line = (
-                              lines[idx + 1].strip()
-                              if idx + 1 < len(lines)
-                              else ""
-                          )
-
-                          if (
-                              url_line
-                              and not url_line.startswith("#")
-                          ):
-
-                              for (kw, cat) in ordered_keywords:
-
-                                  if keyword_match(
-                                      display_name,
-                                      kw
-                                  ):
-
-                                      # Gist grup adı öncelikli.
-                                      # Grup yoksa filter.txt kategorisi.
-                                      group_name = tag if tag else cat
-
-                                      final_inf = set_group_title(
-                                          line,
-                                          group_name,
-                                          normal_mode=True
-                                      )
-
-                                      keyword_buckets[
-                                          (kw, cat)
-                                      ] += (
-                                          f"{final_inf}\n"
-                                          f"{url_line}\n"
-                                      )
-
-                                      link_count += 1
-                                      total_found += 1
-
-                                      # İlk eşleşmede dur.
-                                      break
+                      for (kw, cat) in ordered_keywords:
+                          if keyword_match(display_name, kw):
+                              group_name = tag if tag else cat
+                              final_inf = set_group_title(line, group_name, normal_mode=True)
+                              keyword_buckets[(kw, cat)] += f"{final_inf}\n{url_line}\n"
+                              seen_urls.add(url_line)
+                              link_count += 1
+                              total_found += 1
+                              break
 
                   print(
                       f"✅ [FİLTRE] {url[:50]}... -> "
-                      f"{link_count} kanal eşleşti. "
-                      f"(Group: {tag if tag else 'Filter kategorisi'})"
+                      f"{link_count} kanal. (Group: {tag if tag else 'Filter'})"
                   )
 
               except requests.exceptions.Timeout:
-
                   print(f"❌ ZAMAN AŞIMI: {url[:80]}...")
-
               except requests.exceptions.RequestException as e:
-
-                  print(
-                      f"❌ BAĞLANTI HATASI: {url[:80]}... "
-                      f"Hata: {e}"
-                  )
-
+                  print(f"❌ BAĞLANTI HATASI: {url[:80]}... Hata: {e}")
               except Exception as e:
+                  print(f"❌ HATA: {url[:80]}... Hata: {e}")
 
-                  print(
-                      f"❌ HATA: {url[:80]}... "
-                      f"Hata: {e}"
-                  )
-
-          # =========================================================
-          # 5. SON LİSTEYİ OLUŞTUR
-          #
-          # 1. ALL / RAW
-          # 2. FULL (Gist sırası)
-          # 3. NORMAL (filter.txt sırası)
-          # =========================================================
-
-          final_body = raw_content
-
-          final_body += full_content
-
+          # ============ 6. SON LİSTE ============
+          final_body = raw_content + full_content
           for item in ordered_keywords:
-
               final_body += keyword_buckets[item]
 
-          if epg_line:
+          final_output = (epg_line + "\n" + final_body) if epg_line else ("#EXTM3U\n" + final_body)
 
-              final_output = (
-                  epg_line
-                  + "\n"
-                  + final_body
+          # ============ 7. GIST'E YAZ ============
+          try:
+              upd = requests.patch(
+                  gist_api,
+                  headers=headers,
+                  json={"files": {"favoritv": {"content": final_output}}},
+                  timeout=(10, 30),
               )
-
-          else:
-
-              final_output = (
-                  "#EXTM3U\n"
-                  + final_body
-              )
-
-          # =========================================================
-          # 6. GIST'E YAZ
-          # =========================================================
-
-          upd = requests.patch(
-              gist_api,
-              headers=headers,
-              json={
-                  "files": {
-                      "favoritv": {
-                          "content": final_output
-                      }
-                  }
-              },
-              timeout=30
-          )
+          except Exception as e:
+              print(f"❌ Gist PATCH hatası: {e}")
+              sys.exit(1)
 
           if upd.status_code == 200:
-
               print("\n✨ İŞLEM BAŞARIYLA TAMAMLANDI ✨")
-
               print(f"📦 ALL / RAW: {raw_count} kanal")
               print(f"📂 FULL: {full_count} kanal")
               print(f"🎯 Filtrelenen: {total_found} kanal")
-
-              print(
-                  f"📊 Toplam Çıktı: "
-                  f"{raw_count + full_count + total_found} kanal"
-              )
-
-              print(
-                  "📄 favoritv Gist dosyası başarıyla güncellendi."
-              )
-
+              print(f"📊 Toplam Çıktı: {raw_count + full_count + total_found} kanal")
+              print("📄 favoritv Gist dosyası başarıyla güncellendi.")
           else:
-
-              print("\n❌ Gist Güncelleme Hatası!")
-              print(f"HTTP Kod: {upd.status_code}")
-              print(f"Yanıt: {upd.text[:500]}")
-
+              print(f"\n❌ Gist Güncelleme Hatası! HTTP: {upd.status_code}")
+              print(f"Yanıt: {upd.text[:300]}")
               sys.exit(1)
-
           PYCODE
