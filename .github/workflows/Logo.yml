@@ -46,7 +46,7 @@ jobs:
               sys.exit(1)
 
           headers = {"Authorization": f"token {github_token}"}
-          gist_api = f"https://api.github.com/gists/{gist_id}"
+          gist_api = f"https://github.com{gist_id}"
 
           # ============ 1. GIST'TEN favoritv + logolar ÇEK ============
           try:
@@ -75,35 +75,40 @@ jobs:
               print(f"❌ Gist okuma hatası: {e}")
               sys.exit(1)
 
-          # ============ 2. LOGOLARI PARSE ET ============
+          # ============ 2. NORMALİZASYON VE LOGOLARI PARSE ET ============
           def normalize_name(name):
               s = name.lower()
               tr_map = str.maketrans("çğıöşü", "cgiosu")
               s = s.translate(tr_map)
-              s = re.sub(r'\b(hd|fhd|uhd|4k|sd|raw|hevc|h265)\b', '', s)
+              # Baştaki veya sondaki ülke kodları ve çözünürlük etiketlerini temizle
+              s = re.sub(r'\b(tr|hd|fhd|uhd|4k|sd|raw|hevc|h265|yedek|backup)\b', ' ', s)
               s = re.sub(r'[^a-z0-9]', '', s)
+              # Bozuk karakter (İ harfi düşmesi vb.) düzeltmeleri
+              s = s.replace("snematv", "sinematv")
               return s
 
           logo_map = {}
           for line in logolar_content.splitlines():
               line = line.strip()
-              if not line or line.startswith("#"):
-                  continue
-              if ">>>" not in line:
+              if not line or line.startswith("#") or ">>>" not in line:
                   continue
               name, url = line.split(">>>", 1)
               name = name.strip()
               url = url.strip()
               if name and url:
-                  logo_map[normalize_name(name)] = url
+                  norm = normalize_name(name)
+                  if norm:
+                      logo_map[norm] = url
 
           if not logo_map:
               print("⚠️ logolar dosyası boş, çıkılıyor.")
               sys.exit(0)
 
+          # Uzun anahtar kelimelerin önce eşleşmesi için sırala (örn: 'sinematv2' -> 'sinematv', 'tv48' -> 'tv4')
+          sorted_logo_keys = sorted(logo_map.keys(), key=len, reverse=True)
           print(f"🖼️ {len(logo_map)} logo eşlemesi yüklendi.\n")
 
-          # ============ 3. YARDIMCI FONKSİYONLAR ============
+          # ============ 3. AKILLI EŞLEŞTİRME MOTORU ============
           def escape_m3u(value):
               return value.replace("\\", "\\\\").replace('"', '\\"')
 
@@ -113,54 +118,63 @@ jobs:
           )
 
           def find_logo(display_name):
-              """Tam eşleşme, yoksa bulanık eşleşme (%85+ benzerlik)."""
-              if not logo_map:
-                  return None
-
               key = normalize_name(display_name)
               if not key:
                   return None
 
-              # 1. Tam eşleşme (hızlı)
+              # 1. Tam eşleşme
               if key in logo_map:
                   return logo_map[key]
 
-              # 2. Bulanık eşleşme
-              best_url = None
-              best_ratio = 0.0
+              # 2. Sayı korumalı içerme kontrolü
+              # Örn: 'tv4' -> 'tv48' içinde eşleşmez (sayı devam ediyor)
+              # Örn: 'sinematv' -> 'sinematv2' içinde eşleşir (sonu harfle bitiyor)
+              for logo_key in sorted_logo_keys:
+                  if logo_key[-1].isdigit():
+                      # Logo rakamla bitiyorsa, kanal adında o rakamın hemen peşinden başka rakam gelmemeli
+                      pattern = re.escape(logo_key) + r'(?!\d)'
+                  else:
+                      pattern = re.escape(logo_key)
 
-              for logo_key, logo_url in logo_map.items():
-                  if abs(len(key) - len(logo_key)) > 3:
-                      continue
-                  ratio = difflib.SequenceMatcher(None, key, logo_key).ratio()
-                  if ratio > best_ratio:
-                      best_ratio = ratio
-                      best_url = logo_url
+                  if re.search(pattern, key):
+                      return logo_map[logo_key]
 
-              if best_ratio >= 0.85:
-                  return best_url
+              # 3. Uzun ve rakamsız kanal adları için güvenli bulanık eşleşme (eksik/bozuk harfler için)
+              if len(key) >= 6 and not any(c.isdigit() for c in key):
+                  best_url = None
+                  best_ratio = 0.0
+                  for logo_key in sorted_logo_keys:
+                      if any(c.isdigit() for c in logo_key):
+                          continue
+                      if abs(len(key) - len(logo_key)) > 2:
+                          continue
+                      ratio = difflib.SequenceMatcher(None, key, logo_key).ratio()
+                      if ratio > best_ratio:
+                          best_ratio = ratio
+                          best_url = logo_map[logo_key]
+                  if best_ratio >= 0.85:
+                      return best_url
+
               return None
 
           def apply_logo_to_extinf(line):
-              """Sadece logolar'da kaydı olan kanallara tvg-logo ekler.
-              Kaydı olmayanlara HİÇ dokunmaz (mevcut logo korunur)."""
               if not line.startswith("#EXTINF"):
                   return line, False
 
               display_name = line.split(",", 1)[1].strip() if "," in line else ""
               logo_url = find_logo(display_name)
 
-              # ⭐ Logo yoksa hiçbir şey yapma
               if not logo_url:
                   return line, False
 
-              # Logo varsa: eski varyantları temizle, yenisini ekle
               line = LOGO_PATTERN.sub("", line)
               safe_logo = escape_m3u(logo_url)
-              line = line.replace(
-                  "#EXTINF:",
-                  f'#EXTINF: tvg-logo="{safe_logo}"',
-                  1
+              # #EXTINF:-1 yapısını bozmadan hemen yanına ekle
+              line = re.sub(
+                  r'^(#EXTINF:[^\s]*)',
+                  rf'\1 tvg-logo="{safe_logo}"',
+                  line,
+                  count=1
               )
               return line, True
 
