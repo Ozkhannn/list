@@ -77,25 +77,12 @@ jobs:
           # ============ 2. NORMALIZE ============
           def normalize_name(name):
               s = name.lower()
-
-              # Türkçe karakter
               tr_map = str.maketrans("çğıöşü", "cgiosu")
               s = s.translate(tr_map)
-
-              # Bozuk Türkçe karakter kalıntıları
-              s = re.sub(r'\bs\s*nema\b', 'sinema', s)  # S NEMA
-              s = re.sub(r'\bs\s*nema\b', 'sinema', s)  # SNEMA
-
-              # Baş prefix temizliği: TR 4K, TR 8K, TR, HD, 4K, 8K, UHD, SD
-              s = re.sub(r'^\s*(tr\s*[48]k?|tr|hd|fhd|uhd|4k|8k|sd|raw)\s+', '', s)
-
-              # Parantez içi (suffix): (7), [HD], {4K}
+              s = re.sub(r'\bs\s*nema\b', 'sinema', s)
               s = re.sub(r'\s*[\(\[\{][^\)\]\}]*[\)\]\}]\s*', ' ', s)
-
-              # Kalite etiketleri
               s = re.sub(r'\b(hd|fhd|uhd|4k|8k|sd|raw|hevc|h265)\b', ' ', s)
-
-              # Sadece harf+rakam
+              s = re.sub(r'^\s*tr\s+', '', s)
               s = re.sub(r'[^a-z0-9]', '', s)
               return s
 
@@ -131,9 +118,6 @@ jobs:
           def get_digits(s):
               return set(c for c in s if c.isdigit())
 
-          def strip_trailing_digit(s):
-              return re.sub(r'\d+$', '', s)
-
           def find_logo(display_name):
               if not logo_map:
                   return None
@@ -142,16 +126,13 @@ jobs:
               if not key:
                   return None
 
-              # 1. Tam eşleşme
               if key in logo_map:
                   return logo_map[key]
 
-              # 2. Sondaki rakam silinince tam eşleşme (Sinema TV 1 → sinematv)
-              key_stripped = strip_trailing_digit(key)
+              key_stripped = re.sub(r'\d+$', '', key)
               if key_stripped and key_stripped != key and key_stripped in logo_map:
                   return logo_map[key_stripped]
 
-              # 3. Bulanık eşleşme (rakam seti EŞİT olmalı)
               key_digits = get_digits(key)
               best_url, best_ratio, best_len = None, 0.0, 0
 
@@ -159,6 +140,8 @@ jobs:
                   if get_digits(logo_key) != key_digits:
                       continue
                   if abs(len(key) - len(logo_key)) > 4:
+                      continue
+                  if len(key) >= 4 and len(logo_key) >= 4 and key[:4] != logo_key[:4]:
                       continue
                   ratio = difflib.SequenceMatcher(None, key, logo_key).ratio()
                   if ratio < 0.85:
@@ -180,12 +163,7 @@ jobs:
 
               line = LOGO_PATTERN.sub("", line)
               safe_logo = escape_m3u(logo_url)
-              line = re.sub(
-                  r'^#EXTINF:',
-                  f'#EXTINF: tvg-logo="{safe_logo}"',
-                  line,
-                  count=1
-              )
+              line = re.sub(r'^#EXTINF:', f'#EXTINF: tvg-logo="{safe_logo}"', line, count=1)
               return line, True
 
           # ============ 5. FAVORİTV'İ İŞLE ============
