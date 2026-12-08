@@ -9,7 +9,6 @@ on:
 
 jobs:
   logos:
-    # Sadece önceki workflow BAŞARILI olduysa çalış
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -36,6 +35,7 @@ jobs:
           import os
           import re
           import sys
+          import difflib
           import requests
 
           gist_id = os.environ.get("GIST_ID")
@@ -113,42 +113,63 @@ jobs:
           )
 
           def find_logo(display_name):
+              """Tam eşleşme, yoksa bulanık eşleşme (%85+ benzerlik)."""
               if not logo_map:
                   return None
+
               key = normalize_name(display_name)
+              if not key:
+                  return None
+
+              # 1. Tam eşleşme (hızlı)
               if key in logo_map:
                   return logo_map[key]
-              for k, v in logo_map.items():
-                  if k and k in key:
-                      return v
+
+              # 2. Bulanık eşleşme
+              best_url = None
+              best_ratio = 0.0
+
+              for logo_key, logo_url in logo_map.items():
+                  if abs(len(key) - len(logo_key)) > 3:
+                      continue
+                  ratio = difflib.SequenceMatcher(None, key, logo_key).ratio()
+                  if ratio > best_ratio:
+                      best_ratio = ratio
+                      best_url = logo_url
+
+              if best_ratio >= 0.85:
+                  return best_url
               return None
 
           def apply_logo_to_extinf(line):
-              """#EXTINF satırına tvg-logo ekle (eskiyi temizleyerek)."""
+              """Sadece logolar'da kaydı olan kanallara tvg-logo ekler.
+              Kaydı olmayanlara HİÇ dokunmaz (mevcut logo korunur)."""
               if not line.startswith("#EXTINF"):
                   return line, False
 
               display_name = line.split(",", 1)[1].strip() if "," in line else ""
               logo_url = find_logo(display_name)
 
-              # Eski logo varyantlarını her durumda temizle
-              line = LOGO_PATTERN.sub("", line)
+              # ⭐ Logo yoksa hiçbir şey yapma
+              if not logo_url:
+                  return line, False
 
-              if logo_url:
-                  safe_logo = escape_m3u(logo_url)
-                  line = line.replace(
-                      "#EXTINF:",
-                      f'#EXTINF: tvg-logo="{safe_logo}"',
-                      1
-                  )
-                  return line, True
-              return line, False
+              # Logo varsa: eski varyantları temizle, yenisini ekle
+              line = LOGO_PATTERN.sub("", line)
+              safe_logo = escape_m3u(logo_url)
+              line = line.replace(
+                  "#EXTINF:",
+                  f'#EXTINF: tvg-logo="{safe_logo}"',
+                  1
+              )
+              return line, True
 
           # ============ 4. FAVORİTV'İ İŞLE ============
           lines = favoritv_content.splitlines()
           output_lines = []
           applied = 0
           total_extinf = 0
+          matched_names = []
 
           for line in lines:
               if line.strip().startswith("#EXTINF"):
@@ -157,6 +178,8 @@ jobs:
                   output_lines.append(new_line)
                   if ok:
                       applied += 1
+                      display_name = line.split(",", 1)[1].strip() if "," in line else ""
+                      matched_names.append(display_name)
               else:
                   output_lines.append(line)
 
@@ -167,6 +190,14 @@ jobs:
           print(f"📺 Toplam #EXTINF: {total_extinf}")
           print(f"🖼️ Logo eklenen: {applied}")
           print(f"➖ Logo bulunamayan: {total_extinf - applied}\n")
+
+          if matched_names:
+              print("✅ Eşleşen kanallar (ilk 20):")
+              for n in matched_names[:20]:
+                  print(f"   • {n}")
+              if len(matched_names) > 20:
+                  print(f"   ... ve {len(matched_names) - 20} tane daha")
+              print()
 
           # ============ 5. DEĞİŞİKLİK VAR MI? ============
           if final_output == favoritv_content:
