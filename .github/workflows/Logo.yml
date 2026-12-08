@@ -46,9 +46,9 @@ jobs:
               sys.exit(1)
 
           headers = {"Authorization": f"token {github_token}"}
-          gist_api = f"https://github.com{gist_id}"
+          gist_api = f"https://api.github.com/gists/{gist_id}"
 
-          # ============ 1. GIST'TEN favoritv + logolar ÇEK ============
+          # ============ 1. GIST'TEN ÇEK ============
           try:
               resp = requests.get(gist_api, headers=headers, timeout=(10, 30))
               if resp.status_code != 200:
@@ -58,9 +58,8 @@ jobs:
               files = gist_data.get("files", {})
 
               if "favoritv" not in files:
-                  print("❌ Gist'te 'favoritv' dosyası yok! Önce update workflow'u çalışmalı.")
+                  print("❌ Gist'te 'favoritv' dosyası yok!")
                   sys.exit(1)
-
               if "logolar" not in files:
                   print("❌ Gist'te 'logolar' dosyası yok!")
                   sys.exit(1)
@@ -75,16 +74,32 @@ jobs:
               print(f"❌ Gist okuma hatası: {e}")
               sys.exit(1)
 
-          # ============ 2. LOGOLARI PARSE ET ============
+          # ============ 2. NORMALIZE ============
           def normalize_name(name):
               s = name.lower()
+
+              # Türkçe karakter
               tr_map = str.maketrans("çğıöşü", "cgiosu")
               s = s.translate(tr_map)
-              s = re.sub(r'\b(tr|hd|fhd|uhd|4k|sd|raw|hevc|h265)\b', ' ', s)
+
+              # Bozuk Türkçe karakter kalıntıları
+              s = re.sub(r'\bs\s*nema\b', 'sinema', s)  # S NEMA
+              s = re.sub(r'\bs\s*nema\b', 'sinema', s)  # SNEMA
+
+              # Baş prefix temizliği: TR 4K, TR 8K, TR, HD, 4K, 8K, UHD, SD
+              s = re.sub(r'^\s*(tr\s*[48]k?|tr|hd|fhd|uhd|4k|8k|sd|raw)\s+', '', s)
+
+              # Parantez içi (suffix): (7), [HD], {4K}
+              s = re.sub(r'\s*[\(\[\{][^\)\]\}]*[\)\]\}]\s*', ' ', s)
+
+              # Kalite etiketleri
+              s = re.sub(r'\b(hd|fhd|uhd|4k|8k|sd|raw|hevc|h265)\b', ' ', s)
+
+              # Sadece harf+rakam
               s = re.sub(r'[^a-z0-9]', '', s)
-              s = s.replace("snematv", "sinematv")
               return s
 
+          # ============ 3. PARSE LOGOLAR ============
           logo_map = {}
           for line in logolar_content.splitlines():
               line = line.strip()
@@ -102,10 +117,9 @@ jobs:
               print("⚠️ logolar dosyası boş, çıkılıyor.")
               sys.exit(0)
 
-          sorted_logo_keys = sorted(logo_map.keys(), key=len, reverse=True)
           print(f"🖼️ {len(logo_map)} logo eşlemesi yüklendi.\n")
 
-          # ============ 3. YARDIMCI FONKSİYONLAR ============
+          # ============ 4. YARDIMCI FONKSİYONLAR ============
           def escape_m3u(value):
               return value.replace("\\", "\\\\").replace('"', '\\"')
 
@@ -113,6 +127,12 @@ jobs:
               r"""\s*(?:tvg-logo|logo)\s*=\s*(?:"[^"]*"|'[^']*')""",
               re.IGNORECASE,
           )
+
+          def get_digits(s):
+              return set(c for c in s if c.isdigit())
+
+          def strip_trailing_digit(s):
+              return re.sub(r'\d+$', '', s)
 
           def find_logo(display_name):
               if not logo_map:
@@ -122,38 +142,31 @@ jobs:
               if not key:
                   return None
 
-              # 1. Tam eşleşme (hızlı)
+              # 1. Tam eşleşme
               if key in logo_map:
                   return logo_map[key]
 
-              # 2. Sayı korumalı eşleşme (TV 4 != TV 48, Sinema TV == Sinema TV 2)
-              for logo_key in sorted_logo_keys:
-                  if logo_key[-1].isdigit():
-                      pattern = re.escape(logo_key) + r'(?!\d)'
-                  else:
-                      pattern = re.escape(logo_key)
-                  if re.search(pattern, key):
-                      return logo_map[logo_key]
+              # 2. Sondaki rakam silinince tam eşleşme (Sinema TV 1 → sinematv)
+              key_stripped = strip_trailing_digit(key)
+              if key_stripped and key_stripped != key and key_stripped in logo_map:
+                  return logo_map[key_stripped]
 
-              # 3. Bulanık eşleşme (yalnızca rakamsız uzun isimlerde)
-              if len(key) >= 6 and not any(c.isdigit() for c in key):
-                  best_url = None
-                  best_ratio = 0.0
+              # 3. Bulanık eşleşme (rakam seti EŞİT olmalı)
+              key_digits = get_digits(key)
+              best_url, best_ratio, best_len = None, 0.0, 0
 
-                  for logo_key, logo_url in logo_map.items():
-                      if any(c.isdigit() for c in logo_key):
-                          continue
-                      if abs(len(key) - len(logo_key)) > 2:
-                          continue
-                      ratio = difflib.SequenceMatcher(None, key, logo_key).ratio()
-                      if ratio > best_ratio:
-                          best_ratio = ratio
-                          best_url = logo_url
+              for logo_key, logo_url in logo_map.items():
+                  if get_digits(logo_key) != key_digits:
+                      continue
+                  if abs(len(key) - len(logo_key)) > 4:
+                      continue
+                  ratio = difflib.SequenceMatcher(None, key, logo_key).ratio()
+                  if ratio < 0.85:
+                      continue
+                  if ratio > best_ratio or (ratio == best_ratio and len(logo_key) > best_len):
+                      best_ratio, best_url, best_len = ratio, logo_url, len(logo_key)
 
-                  if best_ratio >= 0.85:
-                      return best_url
-
-              return None
+              return best_url
 
           def apply_logo_to_extinf(line):
               if not line.startswith("#EXTINF"):
@@ -168,14 +181,14 @@ jobs:
               line = LOGO_PATTERN.sub("", line)
               safe_logo = escape_m3u(logo_url)
               line = re.sub(
-                  r'^(#EXTINF:[^\s]*)',
-                  rf'\1 tvg-logo="{safe_logo}"',
+                  r'^#EXTINF:',
+                  f'#EXTINF: tvg-logo="{safe_logo}"',
                   line,
                   count=1
               )
               return line, True
 
-          # ============ 4. FAVORİTV'İ İŞLE ============
+          # ============ 5. FAVORİTV'İ İŞLE ============
           lines = favoritv_content.splitlines()
           output_lines = []
           applied = 0
@@ -210,12 +223,12 @@ jobs:
                   print(f"   ... ve {len(matched_names) - 20} tane daha")
               print()
 
-          # ============ 5. DEĞİŞİKLİK VAR MI? ============
+          # ============ 6. DEĞİŞİKLİK VAR MI? ============
           if final_output == favoritv_content:
               print("ℹ️ Değişiklik yok, Gist güncellenmedi.")
               sys.exit(0)
 
-          # ============ 6. GIST'E YAZ ============
+          # ============ 7. GIST'E YAZ ============
           try:
               upd = requests.patch(
                   gist_api,
