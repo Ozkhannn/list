@@ -148,7 +148,6 @@ jobs:
 
                   logo_digits = get_digits(logo_key)
 
-                  # Logo anahtarında rakam varsa kanalın rakam setiyle eşit olmalı
                   if logo_digits and logo_digits != key_digits:
                       continue
 
@@ -189,7 +188,12 @@ jobs:
 
               line = LOGO_PATTERN.sub("", line)
               safe_logo = escape_m3u(logo_url)
-              line = re.sub(r'^#EXTINF:', f'#EXTINF: tvg-logo="{safe_logo}"', line, count=1)
+              line = re.sub(
+                  r'^(#EXTINF:\s*-?\d+)',
+                  rf'\1 tvg-logo="{safe_logo}"',
+                  line,
+                  count=1
+              )
               return line, True
 
           # ============ 5. FAVORİTV'İ İŞLE ============
