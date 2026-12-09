@@ -1,0 +1,282 @@
+name: Kategori Güncelleme (favoritv)
+
+on:
+  workflow_run:
+    workflows: ["Logo Güncelleme (favoritv)"]
+    types:
+      - completed
+  workflow_dispatch:
+
+jobs:
+  kategoriler:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Repo checkout
+        uses: actions/checkout@v4
+
+      - name: Python kurulumu
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Gerekli paketler
+        run: pip install requests
+
+      - name: Kategorileri uygula
+        env:
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GITHUB_TOKEN: ${{ secrets.GIST_TOKEN }}
+          PYTHONIOENCODING: utf-8
+        run: |
+          python <<'PYCODE'
+          import os
+          import re
+          import sys
+          import difflib
+          import requests
+
+          gist_id = os.environ.get("GIST_ID")
+          github_token = os.environ.get("GITHUB_TOKEN")
+
+          if not gist_id or not github_token:
+              print("❌ GIST_ID veya GITHUB_TOKEN eksik!")
+              sys.exit(1)
+
+          headers = {"Authorization": f"token {github_token}"}
+          gist_api = f"https://api.github.com/gists/{gist_id}"
+
+          # ============ 1. GIST'TEN ÇEK ============
+          try:
+              resp = requests.get(gist_api, headers=headers, timeout=(10, 30))
+              if resp.status_code != 200:
+                  print(f"❌ Gist okunamadı! HTTP: {resp.status_code}")
+                  sys.exit(1)
+              gist_data = resp.json()
+              files = gist_data.get("files", {})
+
+              if "favoritv" not in files:
+                  print("❌ Gist'te 'favoritv' dosyası yok!")
+                  sys.exit(1)
+              if "kategori" not in files:
+                  print("❌ Gist'te 'kategori' dosyası yok!")
+                  sys.exit(1)
+
+              favoritv_content = files["favoritv"]["content"]
+              kategori_content = files["kategori"]["content"]
+
+              print(f"📄 favoritv: {len(favoritv_content.splitlines())} satır")
+              print(f"📂 kategori: {len(kategori_content.splitlines())} satır\n")
+
+          except Exception as e:
+              print(f"❌ Gist okuma hatası: {e}")
+              sys.exit(1)
+
+          # ============ 2. NORMALIZE ============
+          def normalize_name(name):
+              s = name.lower()
+              tr_map = str.maketrans("çğıöşü", "cgiosu")
+              s = s.translate(tr_map)
+              s = re.sub(r'\bs\s*nema\b', 'sinema', s)
+              s = re.sub(r'\s*[\(\[\{][^\)\]\}]*[\)\]\}]\s*', ' ', s)
+              s = re.sub(r'\b(hd|fhd|uhd|4k|8k|sd|raw|hevc|h265)\b', ' ', s)
+              s = re.sub(r'^\s*tr\s*[:\-]?\s+', '', s)
+              s = re.sub(r'[^a-z0-9]', '', s)
+              return s
+
+          # ============ 3. KATEGORİLERİ PARSE ET ============
+          # Format:
+          # <<<Ulusal>>>
+          # Trt1,trt2,trt3
+          # <<<Spor>>>
+          # Trtspor,beinspor
+          kategori_map = {}   # normalize(keyword) -> grup adı
+          kategori_list = []  # sıralı (normalize_kw, grup) — öncelik için
+
+          current_group = None
+          for line in kategori_content.splitlines():
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              if line.startswith("<<<") and line.endswith(">>>"):
+                  current_group = line[3:-3].strip()
+              elif current_group:
+                  for kw in (x.strip() for x in line.split(",") if x.strip()):
+                      nk = normalize_name(kw)
+                      if nk and nk not in kategori_map:
+                          kategori_map[nk] = current_group
+                          kategori_list.append((nk, current_group))
+
+          if not kategori_map:
+              print("⚠️ kategori dosyası boş, çıkılıyor.")
+              sys.exit(0)
+
+          print(f"📂 {len(kategori_map)} kategori anahtarı yüklendi.")
+          print(f"📂 {len(set(g for _, g in kategori_list))} farklı grup\n")
+
+          # ============ 4. YARDIMCI FONKSİYONLAR ============
+          GROUP_TITLE_PATTERN = re.compile(
+              r'\s*group-title\s*=\s*(?:"[^"]*"|\'[^\']*\')',
+              re.IGNORECASE,
+          )
+
+          def escape_m3u(value):
+              return value.replace("\\", "\\\\").replace('"', '\\"')
+
+          def get_digits(s):
+              return set(c for c in s if c.isdigit())
+
+          def find_kategori(display_name):
+              """Kanal adına göre kategori bul."""
+              if not kategori_map:
+                  return None
+
+              key = normalize_name(display_name)
+              if not key:
+                  return None
+
+              # 1. Tam eşleşme
+              if key in kategori_map:
+                  return kategori_map[key]
+
+              # 2. Sondaki rakam silinince tam eşleşme
+              key_stripped = re.sub(r'\d+$', '', key)
+              if key_stripped and key_stripped != key and key_stripped in kategori_map:
+                  return kategori_map[key_stripped]
+
+              # 3. Prefix eşleşmesi (rakam kuralı ile)
+              key_digits = get_digits(key)
+              best_match = None
+              best_len = 0
+
+              for kw_key, group_name in kategori_map.items():
+                  if len(kw_key) < 3:
+                      continue
+                  if not key.startswith(kw_key):
+                      continue
+
+                  kw_digits = get_digits(kw_key)
+                  if kw_digits and kw_digits != key_digits:
+                      continue
+
+                  if len(kw_key) > best_len:
+                      best_match = group_name
+                      best_len = len(kw_key)
+
+              if best_match:
+                  return best_match
+
+              # 4. Fuzzy eşleşme (katı)
+              best_group = None
+              best_ratio = 0.0
+              best_len = 0
+
+              for kw_key, group_name in kategori_map.items():
+                  if get_digits(kw_key) != key_digits:
+                      continue
+                  if abs(len(key) - len(kw_key)) > 4:
+                      continue
+                  if len(key) >= 4 and len(kw_key) >= 4 and key[:4] != kw_key[:4]:
+                      continue
+                  ratio = difflib.SequenceMatcher(None, key, kw_key).ratio()
+                  if ratio < 0.85:
+                      continue
+                  if ratio > best_ratio or (ratio == best_ratio and len(kw_key) > best_len):
+                      best_ratio = ratio
+                      best_group = group_name
+                      best_len = len(kw_key)
+
+              return best_group
+
+          def set_group_title(line, group_name):
+              """#EXTINF satırına group-title ekle (eskiyi temizle).
+              Konum: -1/0 süre değerinden sonra, tvg-logo'dan sonra."""
+              # Eski group-title'ı temizle
+              line = GROUP_TITLE_PATTERN.sub("", line)
+
+              safe_group = escape_m3u(group_name)
+
+              # Süre değerinden sonra ekle: #EXTINF:-1 ...
+              line = re.sub(
+                  r'^(#EXTINF:\s*-?\d+)',
+                  rf'\1 group-title="{safe_group}"',
+                  line,
+                  count=1
+              )
+              return line.replace('  ', ' ')
+
+          # ============ 5. FAVORİTV'İ İŞLE ============
+          lines = favoritv_content.splitlines()
+          output_lines = []
+          applied = 0
+          total_extinf = 0
+          matched_names = []
+          unmatched_names = []
+
+          for line in lines:
+              if line.strip().startswith("#EXTINF"):
+                  total_extinf += 1
+                  display_name = line.split(",", 1)[1].strip() if "," in line else ""
+                  group = find_kategori(display_name)
+
+                  if group:
+                      new_line = set_group_title(line, group)
+                      output_lines.append(new_line)
+                      applied += 1
+                      matched_names.append((display_name, group))
+                  else:
+                      output_lines.append(line)
+                      unmatched_names.append(display_name)
+              else:
+                  output_lines.append(line)
+
+          final_output = "\n".join(output_lines)
+          if not final_output.endswith("\n"):
+              final_output += "\n"
+
+          print(f"📺 Toplam #EXTINF: {total_extinf}")
+          print(f"📂 Kategori atanan: {applied}")
+          print(f"➖ Kategori bulunamayan: {total_extinf - applied}\n")
+
+          if matched_names:
+              print("✅ Kategori atananlar (ilk 20):")
+              for n, g in matched_names[:20]:
+                  print(f"   • [{g}] {n}")
+              if len(matched_names) > 20:
+                  print(f"   ... ve {len(matched_names) - 20} tane daha")
+              print()
+
+          if unmatched_names:
+              print("⚠️ Kategori bulunamayanlar (ilk 20):")
+              for n in unmatched_names[:20]:
+                  print(f"   • {n}")
+              if len(unmatched_names) > 20:
+                  print(f"   ... ve {len(unmatched_names) - 20} tane daha")
+              print()
+
+          # ============ 6. DEĞİŞİKLİK VAR MI? ============
+          if final_output == favoritv_content:
+              print("ℹ️ Değişiklik yok, Gist güncellenmedi.")
+              sys.exit(0)
+
+          # ============ 7. GIST'E YAZ ============
+          try:
+              upd = requests.patch(
+                  gist_api,
+                  headers=headers,
+                  json={"files": {"favoritv": {"content": final_output}}},
+                  timeout=(10, 30),
+              )
+          except Exception as e:
+              print(f"❌ Gist PATCH hatası: {e}")
+              sys.exit(1)
+
+          if upd.status_code == 200:
+              print("✨ favoritv kategori ile güncellendi.")
+          else:
+              print(f"❌ Gist Güncelleme Hatası! HTTP: {upd.status_code}")
+              print(f"Yanıt: {upd.text[:300]}")
+              sys.exit(1)
+          PYCODE
