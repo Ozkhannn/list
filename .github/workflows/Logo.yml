@@ -75,10 +75,14 @@ jobs:
               sys.exit(1)
 
           # ============ 2. NORMALIZE ============
+          def turkish_fold(s):
+              """Sadece Türkçe karakterleri ASCII'ye çevirir."""
+              tr_map = str.maketrans("çğıöşü", "cgiosu")
+              return s.translate(tr_map)
+
           def normalize_name(name):
               s = name.lower()
-              tr_map = str.maketrans("çğıöşü", "cgiosu")
-              s = s.translate(tr_map)
+              s = turkish_fold(s)
               s = re.sub(r'\bs\s*nema\b', 'sinema', s)
               s = re.sub(r'\s*[\(\[\{][^\)\]\}]*[\)\]\}]\s*', ' ', s)
               s = re.sub(r'\b(hd|fhd|uhd|4k|8k|sd|raw|hevc|h265)\b', ' ', s)
@@ -145,12 +149,9 @@ jobs:
                       continue
                   if not key.startswith(logo_key):
                       continue
-
                   logo_digits = get_digits(logo_key)
-
                   if logo_digits and logo_digits != key_digits:
                       continue
-
                   if len(logo_key) > best_prefix_len:
                       best_prefix_match = logo_url
                       best_prefix_len = len(logo_key)
@@ -158,15 +159,16 @@ jobs:
               if best_prefix_match:
                   return best_prefix_match
 
-              # 4. Fuzzy eşleşme (katı)
+              # 4. Fuzzy eşleşme — SADECE Türkçe karakter farkı varsa
               best_url, best_ratio, best_len = None, 0.0, 0
 
               for logo_key, logo_url in logo_map.items():
                   if get_digits(logo_key) != key_digits:
                       continue
-                  if abs(len(key) - len(logo_key)) > 4:
+                  if abs(len(key) - len(logo_key)) > 1:
                       continue
-                  if len(key) >= 4 and len(logo_key) >= 4 and key[:4] != logo_key[:4]:
+                  # Türkçe fold sonrası aynı olmalı
+                  if turkish_fold(key) != turkish_fold(logo_key):
                       continue
                   ratio = difflib.SequenceMatcher(None, key, logo_key).ratio()
                   if ratio < 0.85:
