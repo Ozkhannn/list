@@ -75,18 +75,21 @@ jobs:
               sys.exit(1)
 
           # ============ 2. NORMALIZE ============
-          def turkish_fold(s):
-              """Sadece Türkçe karakterleri ASCII'ye çevirir."""
-              tr_map = str.maketrans("çğıöşü", "cgiosu")
-              return s.translate(tr_map)
-
           def normalize_name(name):
               s = name.lower()
-              s = turkish_fold(s)
+              tr_map = str.maketrans("çğıöşü", "cgiosu")
+              s = s.translate(tr_map)
               s = re.sub(r'\bs\s*nema\b', 'sinema', s)
+              # Parantez içi (7), [HD], {4K}
               s = re.sub(r'\s*[\(\[\{][^\)\]\}]*[\)\]\}]\s*', ' ', s)
-              s = re.sub(r'\b(hd|fhd|uhd|4k|8k|sd|raw|hevc|h265)\b', ' ', s)
+              # Kalite etiketleri (genişletilmiş)
+              s = re.sub(
+                  r'\b(hd|fhd|uhd|4k|8k|sd|raw|hevc|h265|h264|fullhd|full\s*hd|high\s*definition|ultra\s*hd)\b',
+                  ' ', s
+              )
+              # TR: / TR 4K: gibi prefixler
               s = re.sub(r'^\s*tr\s*[:\-]?\s+', '', s)
+              # Harf ve rakam dışı her şeyi sil (+, :, -, ., _, /, \, vb.)
               s = re.sub(r'[^a-z0-9]', '', s)
               return s
 
@@ -159,16 +162,15 @@ jobs:
               if best_prefix_match:
                   return best_prefix_match
 
-              # 4. Fuzzy eşleşme — SADECE Türkçe karakter farkı varsa
+              # 4. Fuzzy eşleşme (katı)
               best_url, best_ratio, best_len = None, 0.0, 0
 
               for logo_key, logo_url in logo_map.items():
                   if get_digits(logo_key) != key_digits:
                       continue
-                  if abs(len(key) - len(logo_key)) > 1:
+                  if abs(len(key) - len(logo_key)) > 4:
                       continue
-                  # Türkçe fold sonrası aynı olmalı
-                  if turkish_fold(key) != turkish_fold(logo_key):
+                  if len(key) >= 4 and len(logo_key) >= 4 and key[:4] != logo_key[:4]:
                       continue
                   ratio = difflib.SequenceMatcher(None, key, logo_key).ratio()
                   if ratio < 0.85:
